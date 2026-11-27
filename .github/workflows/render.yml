@@ -1,0 +1,92 @@
+name: render
+# Motor público de desenho animado: renderiza UM vídeo por disparo (workflow_dispatch, só quem tem o token do dono dispara).
+# Não guarda segredo, token, roteiro nem dado de canal: recebe só o pacote daquele vídeo (cenas + narração pronta), por um link
+# temporário, conferido pelo sha256. Devolve o vídeo-base (sem as camadas de cada rede) e a capa como artefato de 1 dia.
+# Nada roda em pull request: este workflow só tem workflow_dispatch (sem pull_request nem pull_request_target).
+run-name: render ${{ inputs.id }}
+on:
+  workflow_dispatch:
+    inputs:
+      id:
+        description: 'id do vídeo (AAAA-MM-DD-slug)'
+        required: true
+      pacote_url:
+        description: 'link temporário do pacote (tar.gz)'
+        required: true
+      sha256:
+        description: 'sha256 do pacote'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-${{ inputs.id }}
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - name: Conferir entradas
+        env: { ID: "${{ inputs.id }}", URL: "${{ inputs.pacote_url }}", SHA: "${{ inputs.sha256 }}" }
+        run: |
+          [[ "$ID" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9]+(-[a-z0-9]+)*$ ]] || { echo "id inválido"; exit 1; }
+          [[ "$SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "sha256 inválido"; exit 1; }
+          [[ "$URL" =~ ^https://res\.cloudinary\.com/[a-z0-9]+/raw/upload/ ]] || { echo "link fora da hospedagem esperada"; exit 1; }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Cache do pacote npm do Playwright
+        uses: actions/cache@v4
+        with: { path: ~/.npm, key: npm-playwright-core-1.49.1 }
+      - run: npm i --no-save --no-package-lock --ignore-scripts --no-audit --no-fund playwright-core@1.49.1
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12', cache: pip, cache-dependency-path: motor/requirements.txt }
+      - run: pip install -q -r motor/requirements.txt
+      - name: ffmpeg (já vem no runner; senão, instala)
+        run: command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+      - name: Baixar e conferir o pacote (sha256)
+        env: { ID: "${{ inputs.id }}", URL: "${{ inputs.pacote_url }}", SHA: "${{ inputs.sha256 }}" }
+        run: |
+          curl -fsSL "$URL" -o pacote.tgz
+          echo "$SHA  pacote.tgz" | sha256sum -c -
+          mkdir -p job && tar -xzf pacote.tgz -C job --no-same-owner --no-overwrite-dir
+          # só os arquivos esperados (nada fora de job/, nada executável estranho)
+          find job -type f | grep -vE '^job/(web/[A-Za-z0-9_./-]+\.(js|html)|audio\.py|work/tempo\.json|base\.json|voice-(youtube|meta)\.wav)$' && { echo "arquivo inesperado no pacote"; exit 1; } || true
+          mkdir -p job/web/lib && cp kit/vendor/three.module.js job/web/lib/ && cp kit/tools/render.mjs kit/tools/mix.py job/
+          cat job/web/toonbase.js job/web/roman.js > job/web/toon.js
+      - name: Retomar quadros (cache)
+        uses: actions/cache/restore@v4
+        with:
+          path: job/frames
+          key: quadros-${{ inputs.id }}-${{ inputs.sha256 }}-${{ github.run_id }}
+          restore-keys: quadros-${{ inputs.id }}-${{ inputs.sha256 }}-
+      - name: Render em paralelo (1 processo por núcleo, RESUME=1)
+        run: |
+          cd job; total=$(node -e "console.log(JSON.parse(require('fs').readFileSync('work/tempo.json')).total)"); P=$(nproc); echo "núcleos: $P, quadros: $total"; t0=$(date +%s)
+          export CHROME="$(command -v google-chrome || command -v chromium || true)"
+          for ((w=0; w<P; w++)); do (
+            for ((a=w*100; a<total; a+=P*100)); do b=$((a+99)); [ $b -ge $total ] && b=$((total-1))
+              RESUME=1 node render.mjs frames "$a-$b" 2>&1 | grep -v "GL Driver" | tail -1; done ) > "render-$w.log" 2>&1 & done
+          wait; cat render-*.log; n=$(ls frames | wc -l); echo "s/quadro: $(( ($(date +%s)-t0) / (n>0?n:1) ))"
+          [ "$n" -ge "$total" ] || { echo "faltam quadros ($n de $total)"; exit 1; }
+      - name: Guardar o progresso (cache, mesmo se falhar)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: job/frames
+          key: quadros-${{ inputs.id }}-${{ inputs.sha256 }}-${{ github.run_id }}
+      - name: Som (trilha a −6 dB da voz), −14 LUFS, vídeo-base e QA
+        run: python3 motor/base.py job
+      - uses: actions/upload-artifact@v4
+        with:
+          name: base-${{ inputs.id }}
+          path: |
+            job/out/base-youtube.mp4
+            job/out/base-meta.mp4
+            job/out/capa.jpg
+            job/out/qa-base.json
+          retention-days: 1
+          if-no-files-found: error
